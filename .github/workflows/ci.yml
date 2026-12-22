@@ -1,0 +1,23 @@
+name: CI - DevOps Agent
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unit tests
+        run: python3 -m unittest -v
+      - name: Docker build
+        run: docker build -t devops-agent:ci .
+      - name: Container smoke test
+        run: |
+          docker run -d --name agent -p 127.0.0.1:18080:8080 devops-agent:ci
+          trap 'docker rm -f agent' EXIT
+          curl --retry 10 --retry-delay 1 --retry-connrefused --fail http://127.0.0.1:18080/health
+          curl --fail http://127.0.0.1:18080/api/state
