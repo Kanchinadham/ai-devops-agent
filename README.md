@@ -1,22 +1,23 @@
-# AI DevOps Agent
+# AI DevOps Agent v2
 
-A read-only operational diagnostic agent for the Live System Monitor and Incident Tracker API portfolio services. The dashboard triggers a real health scan of both services in parallel and presents observed HTTP status, latency, anomaly classification, and troubleshooting recommendations.
+[Live dashboard](https://ai-devops-agent-zzl3.onrender.com) · [CI](https://github.com/Kanchinadham/ai-devops-agent/actions/workflows/ci.yml)
 
-## Intelligence and autonomy
+Read-only DevOps portfolio agent for two public health endpoints: Live System Monitor and Incident Tracker API. The agent records real HTTP status and latency, learns robust latency baselines, and produces actionable incident runbooks.
 
-The agent uses an adaptive statistical baseline (median and median absolute deviation over up to 20 recent healthy latency samples) and deterministic diagnostic rules. It is not an LLM or a production autonomous remediation system. When observations are sparse it uses an explicit initial threshold. Slow and unsuccessful requests are not treated as confirmed outages because free hosting may have a cold start.
+## Capabilities
 
-- Observe: fixed allowlist of two public HTTPS health endpoints, no redirects or user-supplied targets.
-- Analyze: compare latency against learned baseline, classify healthy / slow / unconfirmed.
-- Recommend: actionable troubleshooting steps; no remote writes, cloud credentials, restarts, or notifications.
-- Remember: bounded in-memory history; scans on demand only, at most one per minute and one in progress. State and baselines reset when the host restarts.
+- Scheduled background monitoring when enabled on an always-on host, plus manual scanning.
+- Detect anomalies and track consecutive observations; repeated anomalies trigger investigation.
+- Automated read-only troubleshooting runbooks; no remote restarts, rollbacks, credentials for infrastructure or command execution.
+- Optional OpenAI Responses API incident analysis (GPT-4.1 mini by default), only after at least two consecutive anomalies on a scheduled scan. Only bounded public health metadata is provided to the model. No logs or secrets are sent.
+- Rate-limited AI: at most four attempts per rolling day and one per hour per running process; manual public scans never call the API. A restart resets history and limits. Set an independent provider budget and monitor usage.
+- Rule-based fallback if AI is disabled or unavailable. Generated analysis is advisory, not proof of root cause.
 
 ## Run
 
 ```sh
 python3 -m unittest -v
 python3 agent.py
-# http://localhost:8080
 ```
 
 ```sh
@@ -24,8 +25,20 @@ docker build -t ai-devops-agent .
 docker run --rm -p 127.0.0.1:8080:8080 ai-devops-agent
 ```
 
-HTTP endpoints: GET / (dashboard), GET /health, GET /api/state, POST /api/scan (requires X-Portfolio-Scan: 1, no body). Public demo checks only the two linked portfolio systems. No sensitive information is entered or stored. Free plan usage and cold starts can affect readings.
-
 ## Deployment
 
-Docker image uses a non-root user. GitHub Actions runs unit tests and builds the container. Configure Render as a Docker Web Service with PORT=8080, /health as health check and auto-deploy after CI checks pass.
+Use a Docker Web Service on Render, PORT=8080, health path /health, and auto-deploy after CI passes.
+
+| Environment variable | Value |
+| --- | --- |
+| MONITOR_INTERVAL_SECONDS | 300 for every five minutes on an always-on host; 0 disables scheduled checks |
+| OPENAI_API_KEY | Secret, entered only in the hosting environment; never commit it |
+| OPENAI_MODEL | gpt-4.1-mini (default) |
+
+Continuous monitoring requires paid always-on compute; free hosting can sleep, and restarting or redeploying resets in-memory observations. API billing is separate. The dashboard reports actual configuration and analysis status. Configuring a key does not guarantee successful provider responses. 
+
+HTTP routes: GET /, GET /health, GET /api/state, POST /api/scan (requires X-Portfolio-Scan: 1 and empty body). Fixed HTTPS destinations; no user-supplied target URLs or cloud write access. Public data only.
+
+## Tests
+
+GitHub Actions runs Python unit tests, builds the non-root Docker container and verifies HTTP health/state endpoints. The OpenAI response behavior is tested with a mock; actual AI calls require a configured key.
