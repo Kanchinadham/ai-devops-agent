@@ -6,11 +6,11 @@ Read-only DevOps portfolio agent for two public health endpoints: Live System Mo
 
 ## Capabilities
 
-- Scheduled background monitoring when enabled on an always-on host, plus manual scanning.
+- Scheduled background monitoring when enabled on an always-on host, plus manual scanning. Scheduled scans wait for an active scan to finish and take priority over additional manual scans.
 - Detect anomalies and track consecutive observations; repeated anomalies trigger investigation.
 - Automated read-only troubleshooting runbooks; no remote restarts, rollbacks, credentials for infrastructure or command execution.
-- Optional OpenAI Responses API incident analysis (GPT-4.1 mini by default), only after at least two consecutive anomalies on a scheduled scan. Only bounded public health metadata is provided to the model. No logs or secrets are sent.
-- Rate-limited AI: at most four attempts per rolling day and one per hour per running process; manual public scans never call the API. A restart resets history and limits. Set an independent provider budget and monitor usage.
+- Optional OpenAI Responses API incident analysis (GPT-4.1 mini by default), only after at least two consecutive anomalous scheduled observations for the same service. Only bounded public health metadata is provided to the model. No logs or secrets are sent.
+- Rate-limited AI: at most four attempts per rolling day and one per hour per running process. Manual public scans cannot call the API, alter scheduled anomaly counts, or train the scheduled baseline. A restart resets history and limits. The latest generated analysis is timestamped and retained as historical context until a new one is available. Set an independent provider budget and monitor usage.
 - Rule-based fallback if AI is disabled or unavailable. Generated analysis is advisory, not proof of root cause.
 
 ## Run
@@ -37,8 +37,8 @@ Use a Docker Web Service on Render, PORT=8080, health path /health, and auto-dep
 
 Continuous monitoring requires paid always-on compute; free hosting can sleep, and restarting or redeploying resets in-memory observations. API billing is separate. The dashboard reports actual configuration and analysis status. Configuring a key does not guarantee successful provider responses. 
 
-HTTP routes: GET /, GET /health, GET /api/state, POST /api/scan (requires X-Portfolio-Scan: 1 and empty body). Fixed HTTPS destinations; no user-supplied target URLs or cloud write access. Public data only.
+HTTP routes: GET /, GET /health, GET /api/state, POST /api/scan (requires X-Portfolio-Scan: 1 and empty body). Fixed HTTPS destinations; no user-supplied target URLs or cloud write access. Public data only. The manual scan header is not authentication; deploy behind a rate-limiting reverse proxy for stronger public-traffic protection. The built-in server caps active connections and sets an idle socket timeout.
 
 ## Tests
 
-GitHub Actions runs Python unit tests, builds the non-root Docker container and verifies HTTP health/state endpoints. The OpenAI response behavior is tested with a mock; actual AI calls require a configured key.
+GitHub Actions runs Python unit tests, builds the non-root Docker container and verifies HTTP health/state endpoints. Tests also cover malformed health and AI responses, scheduled/manual scan isolation, cooldown and failure behavior, and real local HTTP requests. The OpenAI response behavior is tested with a mock; actual AI calls require a configured key.
