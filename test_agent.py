@@ -55,9 +55,137 @@ class Diagnostics(unittest.TestCase):
         opener=MagicMock()
         opener.open.side_effect=http.client.BadStatusLine("bad")
         with patch.object(agent,"build_opener",return_value=opener):
-            result=agent.probe("https://example.invalid")
+            result=agent.probe_once("https://example.invalid", 15)
         self.assertFalse(result["ok"])
         self.assertIsNone(result["http"])
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class RetryTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(agent.time, "monotonic", self.clock.monotonic))
+        self.sleep = self.stack.enter_context(patch.object(agent.time, "sleep",
+                                                           side_effect=self.clock.sleep))
+        self.once = self.stack.enter_context(patch.object(agent, "probe_once"))
+
+    def test_gateway_error_recovers_and_preserves_attempt_history(self):
+        self.once.side_effect = [dict(UNHEALTHY, http=502), UNHEALTHY, HEALTHY]
+        progress = []
+        result = agent.probe("https://example.invalid", progress.append)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["recovered_after_retry"])
+        self.assertEqual(result["initial_http"], 502)
+        self.assertEqual(result["http"], 200)
+        self.assertEqual(result["attempt_count"], 3)
+        self.assertEqual([a["http"] for a in result["attempts"]], [502, 503, 200])
+        self.assertEqual(result["elapsed_ms"], 15000)
+        self.assertEqual(result["latency_ms"], 100)
+        self.assertFalse(result["retry_exhausted"])
+        self.assertEqual([p["phase"] for p in progress],
+                         ["checking", "waiting", "checking", "waiting", "checking", "complete"])
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [5, 10])
+
+    def test_all_transient_failures_stop_after_five_attempts(self):
+        self.once.return_value = dict(UNHEALTHY, http=504)
+        result = agent.probe("https://example.invalid")
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["recovered_after_retry"])
+        self.assertTrue(result["retry_exhausted"])
+        self.assertEqual(result["attempt_count"], 5)
+        self.assertEqual(self.once.call_count, 5)
+        self.assertEqual(result["elapsed_ms"], 60000)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], list(agent.RETRY_DELAYS))
+
+    def test_network_error_can_recover(self):
+        self.once.side_effect = [dict(UNHEALTHY, http=None), HEALTHY]
+        result = agent.probe("https://example.invalid")
+        self.assertTrue(result["recovered_after_retry"])
+        self.assertIsNone(result["initial_http"])
+        self.assertEqual(result["attempt_count"], 2)
+
+    def test_non_transient_and_malformed_health_fail_without_retry(self):
+        for status in (200, 301, 401, 404, 429, 500):
+            with self.subTest(status=status):
+                self.once.reset_mock()
+                self.once.return_value = dict(UNHEALTHY, http=status)
+                result = agent.probe("https://example.invalid")
+                self.assertEqual(result["attempt_count"], 1)
+                self.assertFalse(result["recovered_after_retry"])
+                self.assertFalse(result["retry_exhausted"])
+                self.once.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_retry_stops_when_permanent_failure_replaces_temporary_error(self):
+        self.once.side_effect = [dict(UNHEALTHY, http=502), dict(UNHEALTHY, http=404)]
+        result = agent.probe("https://example.invalid")
+        self.assertEqual(result["http"], 404)
+        self.assertEqual(result["attempt_count"], 2)
+        self.assertFalse(result["retry_exhausted"])
+
+    def test_deadline_caps_each_request_timeout_and_prevents_extra_attempts(self):
+        def timeout(url, seconds):
+            self.clock.sleep(seconds)
+            return dict(UNHEALTHY, http=None)
+        self.once.side_effect = timeout
+        with patch.object(agent, "PROBE_WINDOW", 17), patch.object(agent, "RETRY_DELAYS", (1, 5)):
+            result = agent.probe("https://example.invalid")
+        self.assertEqual([c.args[1] for c in self.once.call_args_list], [15, 1])
+        self.assertEqual(result["elapsed_ms"], 17000)
+        self.assertTrue(result["retry_exhausted"])
+        self.assertEqual(result["attempt_count"], 2)
+
+    def test_healthy_first_attempt_never_sleeps(self):
+        self.once.return_value = HEALTHY
+        result = agent.probe("https://example.invalid")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["attempt_count"], 1)
+        self.assertFalse(result["recovered_after_retry"])
+        self.sleep.assert_not_called()
+
+
+class ProbeIntegrationTests(unittest.TestCase):
+    def test_real_http_gateway_response_then_recovery(self):
+        class FlakyHealth(agent.BaseHTTPRequestHandler):
+            requests = 0
+
+            def do_GET(self):
+                type(self).requests += 1
+                if self.requests == 1:
+                    status, body = 502, b"temporary"
+                else:
+                    status, body = 200, b'{"status":"ok"}'
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = agent.ThreadingHTTPServer(("127.0.0.1", 0), FlakyHealth)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.object(agent, "RETRY_DELAYS", (0,)):
+                result = agent.probe(f"http://127.0.0.1:{server.server_port}/health")
+            self.assertTrue(result["recovered_after_retry"])
+            self.assertEqual(result["initial_http"], 502)
+            self.assertEqual(result["http"], 200)
+            self.assertEqual(FlakyHealth.requests, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(3)
 
 
 class AITests(unittest.TestCase):
@@ -140,6 +268,48 @@ class ScanTests(unittest.TestCase):
         self.observe("scheduled",HEALTHY)
         self.assertEqual(set(agent.SCHEDULED_FAILURES.values()),{0})
         self.assertIn("Awaiting",agent.STATE["ai_status"])
+
+    def test_recovered_scan_resets_streak_and_does_not_trigger_ai_or_train_baseline(self):
+        self.observe("scheduled")
+        recovered = dict(HEALTHY, attempt_count=3, recovered_after_retry=True,
+                         initial_http=502, elapsed_ms=15000, retry_exhausted=False)
+        self.observe("scheduled", recovered)
+        self.ai.assert_not_called()
+        self.assertEqual(set(agent.SCHEDULED_FAILURES.values()), {0})
+        self.assertTrue(all(not x for x in agent.SAMPLES.values()))
+        for r in agent.STATE["results"]:
+            self.assertEqual(r["state"], "healthy")
+            self.assertTrue(r["recovered_after_retry"])
+            self.assertTrue(r["recovered_since_last_scan"])
+            self.assertEqual(r["consecutive_failures"], 0)
+        self.assertTrue(all(r["recovered_after_retry"] for r in agent.STATE["history"][0]["states"]))
+        self.assertEqual(agent.STATE["probe_progress"], {})
+
+    def test_progress_is_visible_during_scan_and_cleared_after_completion(self):
+        def fake_probe(url, progress):
+            progress({"phase":"waiting","attempt_count":1,"last_http":502,
+                      "retry_delay_seconds":5,"next_attempt":2})
+            name = next(name for name, target in agent.TARGETS.items() if target == url)
+            with agent.LOCK:
+                self.assertEqual(agent.STATE["probe_progress"][name]["last_http"], 502)
+            progress({"phase":"complete","attempt_count":2,"last_http":200})
+            return dict(HEALTHY, attempt_count=2, recovered_after_retry=True,
+                        initial_http=502, elapsed_ms=5200, retry_exhausted=False)
+        self.probe.side_effect=fake_probe
+        self.observe("manual")
+        self.assertEqual(agent.STATE["probe_progress"], {})
+        self.assertIsNone(agent.STATE["scan_error"])
+        self.assertEqual(len(agent.STATE["results"]), len(agent.TARGETS))
+        self.assertTrue(all(r["recovered_after_retry"] for r in agent.STATE["results"]))
+
+    def test_recovery_detected_between_scans_without_retry(self):
+        self.observe("manual")
+        self.observe("manual", dict(HEALTHY, attempt_count=1, recovered_after_retry=False))
+        self.assertTrue(all(r["recovered_since_last_scan"] for r in agent.STATE["results"]))
+        self.assertFalse(any(r["recovered_after_retry"] for r in agent.STATE["results"]))
+        self.ai.assert_not_called()
+        self.observe("manual", HEALTHY)
+        self.assertFalse(any(r["recovered_since_last_scan"] for r in agent.STATE["results"]))
 
     def test_public_scans_cannot_train_scheduled_baseline(self):
         self.observe("manual",HEALTHY)
@@ -224,6 +394,7 @@ class RouteTests(unittest.TestCase):
         status,body,_=self.request("GET","/api/state")
         self.assertEqual(status,200)
         self.assertIn("scheduled_pending",json.loads(body))
+        self.assertIn("probe_progress",json.loads(body))
         self.assertEqual(json.loads(body)["cooldown_remaining_seconds"],0)
         self.assertEqual(self.request("GET","/")[0],200)
         self.assertEqual(self.request("GET","/missing")[0],404)
